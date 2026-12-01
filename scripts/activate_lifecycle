@@ -31,8 +31,21 @@ import argparse
 import rclpy
 import time
 
-from lifecycle_msgs.msg import Transition
-from lifecycle_msgs.srv import ChangeState
+from lifecycle_msgs.msg import State, Transition
+from lifecycle_msgs.srv import ChangeState, GetState
+
+
+def get_current_state(node, client, timeout):
+    """Return the id of the current lifecycle state, or None when it is unknown.
+
+    A transition can succeed while its reply is lost, so the reply alone cannot
+    tell whether another attempt is still needed.
+    """
+    future = client.call_async(GetState.Request())
+    rclpy.spin_until_future_complete(node, future, timeout_sec=timeout)
+    if future.result() is None:
+        return None
+    return future.result().current_state.id
 
 
 def main(args=None):
@@ -51,15 +64,11 @@ def main(args=None):
     node = rclpy.create_node(f'activate_{arg.node}')
 
     if arg.namespace == '/':
-        cli = node.create_client(
-            ChangeState,
-            f'{arg.namespace}'
-            f'{arg.node}/change_state')
+        prefix = f'{arg.namespace}{arg.node}'
     else:
-        cli = node.create_client(
-            ChangeState,
-            f'/{arg.namespace}/'
-            f'{arg.node}/change_state')
+        prefix = f'/{arg.namespace}/{arg.node}'
+    cli = node.create_client(ChangeState, f'{prefix}/change_state')
+    state_cli = node.create_client(GetState, f'{prefix}/get_state')
 
     available = False
     for i in range(arg.transition_attempts):
@@ -77,7 +86,17 @@ def main(args=None):
     configured = False
     activated = False
 
-    if arg.auto_configure:
+    # Continue from the state the node is in, not from the one this script assumes.
+    current = get_current_state(node, state_cli, arg.timeout)
+    if current == State.PRIMARY_STATE_ACTIVE:
+        node.get_logger().info('Lifecycle node is already active.')
+        configured = True
+        activated = True
+    elif current == State.PRIMARY_STATE_INACTIVE:
+        node.get_logger().info('Lifecycle node is already configured.')
+        configured = True
+
+    if arg.auto_configure and not configured:
         req.transition.id = Transition.TRANSITION_CONFIGURE
         for i in range(arg.transition_attempts):
             node.get_logger().info(
@@ -89,6 +108,12 @@ def main(args=None):
                 configured = True
                 break
             else:
+                current = get_current_state(node, state_cli, arg.timeout)
+                if current in (State.PRIMARY_STATE_INACTIVE, State.PRIMARY_STATE_ACTIVE):
+                    node.get_logger().info(
+                        'Lifecycle node configured successfully (reply lost, state confirmed).')
+                    configured = True
+                    break
                 node.get_logger().warn(f'Configuration attempt {i+1} failed. Retrying...')
                 time.sleep(arg.timeout)
 
@@ -96,7 +121,7 @@ def main(args=None):
         node.get_logger().error(
             f'Failed to configure the lifecycle node after {arg.transition_attempts} attempts')
 
-    if configured and arg.auto_activate:
+    if configured and arg.auto_activate and not activated:
         req.transition.id = Transition.TRANSITION_ACTIVATE
         for i in range(arg.transition_attempts):
             node.get_logger().info(
@@ -108,6 +133,12 @@ def main(args=None):
                 activated = True
                 break
             else:
+                current = get_current_state(node, state_cli, arg.timeout)
+                if current == State.PRIMARY_STATE_ACTIVE:
+                    node.get_logger().info(
+                        'Lifecycle node activated successfully (reply lost, state confirmed).')
+                    activated = True
+                    break
                 node.get_logger().warn(f'Activation attempt {i+1} failed. Retrying...')
                 time.sleep(arg.timeout)
 
