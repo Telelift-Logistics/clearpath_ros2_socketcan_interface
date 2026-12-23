@@ -71,4 +71,8 @@ ament_export_targets(
   export_${PROJECT_NAME}
 )
 
+install(FILES LICENSE
+  DESTINATION share/${PROJECT_NAME}
+)
+
 ament_package()
